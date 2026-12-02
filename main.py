@@ -1,6 +1,8 @@
-from transpiler.cpp_transpiler import CppTranspiler
 import os
 import sys
+import io
+import contextlib
+import subprocess
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QStackedWidget, QWidget,
     QHBoxLayout, QVBoxLayout, QFrame, QLabel, QComboBox,
@@ -8,15 +10,19 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import (
     QTimer, QDateTime, Qt, QPropertyAnimation,
-    QEasingCurve, Property
+    QVariantAnimation, QEasingCurve, Property
 )
 from PySide6.QtGui import QIcon, QPainter, QColor
+
 from ui.intro_screen import IntroScreen
 from ui.history_sidebar import HistorySidebar
+from ui.settings_sidebar import SettingsSidebar, THEMES
+from ui.syntax_highlighter import PythonHighlighter, CppHighlighter
+from transpiler.cpp_transpiler import CppTranspiler
 
 
 class WhiteFadeOverlay(QWidget):
-    """Непрозора біла шторка всередині вікна: плавно розчиняє заставку у білий і відкриває конвертер."""
+    """Opaque white curtain inside the window for smooth scene transitions."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self._alpha = 0
@@ -48,6 +54,50 @@ class MainWindow(QMainWindow):
         self.overlay.setGeometry(self.rect())
 
 
+def lerp_hex_color(hex1: str, hex2: str, t: float) -> str:
+    """Linearly interpolates between two hex colors for smooth gradient theme morphing."""
+    c1 = QColor(hex1)
+    c2 = QColor(hex2)
+    r = round(c1.red() + (c2.red() - c1.red()) * t)
+    g = round(c1.green() + (c2.green() - c1.green()) * t)
+    b = round(c1.blue() + (c2.blue() - c1.blue()) * t)
+    return QColor(r, g, b).name()
+
+
+def run_python_code(source_code: str) -> tuple[str, bool]:
+    if getattr(sys, 'frozen', False):
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        try:
+            compiled = compile(source_code, "<PyConvert>", "exec")
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                exec(compiled, {"__name__": "__main__"})
+            out = stdout_buf.getvalue()
+            err = stderr_buf.getvalue()
+            if err:
+                return f"# Error:\n{err.strip()}", False
+            return out if out.strip() else "# Program finished with no output (exit code 0).", True
+        except Exception as e:
+            return f"# Error ({type(e).__name__}): {e}", False
+    else:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", source_code],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            if proc.returncode != 0:
+                err_text = proc.stderr.strip() or f"Process exited with code {proc.returncode}"
+                return f"# Error:\n{err_text}", False
+            out_text = proc.stdout
+            return out_text if out_text.strip() else "# Program finished with no output (exit code 0).", True
+        except subprocess.TimeoutExpired:
+            return "# Error (TimeoutError): Execution exceeded 5 seconds limit.", False
+        except Exception as e:
+            return f"# Error ({type(e).__name__}): {e}", False
+
+
 app = QApplication(sys.argv)
 
 if getattr(sys, 'frozen', False):
@@ -72,13 +122,12 @@ stacked_widget.addWidget(intro_screen)
 
 # --- SCENE 2: Main Converter Screen ---
 converter_screen = QWidget()
-converter_screen.setStyleSheet("background-color: #a7ff91; color: #132a0e;")
 
 root_h_layout = QHBoxLayout(converter_screen)
 root_h_layout.setContentsMargins(0, 0, 0, 0)
 root_h_layout.setSpacing(0)
 
-# 1. History Sidebar (collapsible)
+# 1. Left History Sidebar
 history_sidebar = HistorySidebar()
 root_h_layout.addWidget(history_sidebar)
 
@@ -89,71 +138,34 @@ main_layout.setContentsMargins(15, 12, 15, 15)
 main_layout.setSpacing(12)
 root_h_layout.addWidget(content_widget)
 
+# 3. Right Settings Sidebar
+settings_sidebar = SettingsSidebar()
+root_h_layout.addWidget(settings_sidebar)
+
 # --- TOP BAR ---
 top_bar = QFrame()
 top_bar.setObjectName("top_bar")
-top_bar.setStyleSheet("""
-    QFrame#top_bar {
-        background-color: #a7ff91;
-        border: 2px solid #000000;
-        border-radius: 6px;
-    }
-""")
 top_layout = QHBoxLayout(top_bar)
 top_layout.setContentsMargins(0, 0, 10, 0)
 top_layout.setSpacing(0)
 
-# Left block "PyConvert"
 title_box = QFrame()
-title_box.setStyleSheet("""
-    QFrame {
-        background-color: #68a858;
-        border-right: 2px solid #000000;
-        border-top-left-radius: 4px;
-        border-bottom-left-radius: 4px;
-    }
-""")
 title_box_layout = QHBoxLayout(title_box)
 title_box_layout.setContentsMargins(16, 6, 16, 6)
 
 title_label = QLabel("PyConvert")
-title_label.setStyleSheet('font-family: "Comic Sans MS"; font-size: 16px; font-weight: bold; color: #000000; border: none;')
 title_box_layout.addWidget(title_label)
 
-# Center double block [Time | Date]
 clock_box = QFrame()
-clock_box.setStyleSheet("""
-    QFrame {
-        background-color: #68a858;
-        border: none;
-    }
-""")
 clock_box_layout = QHBoxLayout(clock_box)
 clock_box_layout.setContentsMargins(0, 0, 0, 0)
 clock_box_layout.setSpacing(0)
 
 time_label = QLabel()
 time_label.setAlignment(Qt.AlignCenter)
-time_label.setStyleSheet("""
-    font-family: "Consolas";
-    font-size: 14px;
-    font-weight: bold;
-    color: #000000;
-    padding: 6px 14px;
-    border-left: 2px solid #000000;
-    border-right: 2px solid #000000;
-""")
 
 date_label = QLabel()
 date_label.setAlignment(Qt.AlignCenter)
-date_label.setStyleSheet("""
-    font-family: "Consolas";
-    font-size: 14px;
-    font-weight: bold;
-    color: #000000;
-    padding: 6px 14px;
-    border-right: 2px solid #000000;
-""")
 
 clock_box_layout.addWidget(time_label)
 clock_box_layout.addWidget(date_label)
@@ -168,33 +180,8 @@ clock_timer = QTimer()
 clock_timer.timeout.connect(update_clock)
 clock_timer.start(1000)
 
-# Right menu combobox
 menu_combo = QComboBox()
-menu_combo.addItems(["Menu ▾", "History", "Settings (soon)", "About (soon)"])
-menu_combo.setStyleSheet("""
-    QComboBox {
-        background-color: #ffffff;
-        color: #000000;
-        border: 2px solid #000000;
-        border-radius: 6px;
-        padding: 4px 12px;
-        font-family: "Segoe UI";
-        font-size: 13px;
-        font-weight: bold;
-        min-width: 115px;
-    }
-    QComboBox:hover {
-        background-color: #2d5a27;
-        color: #ffffff;
-    }
-    QComboBox QAbstractItemView {
-        background-color: #ecffe7;
-        color: #000000;
-        border: 2px solid #000000;
-        selection-background-color: #68a858;
-        selection-color: #ffffff;
-    }
-""")
+menu_combo.addItems(["Menu ▾", "History", "Settings", "About (soon)"])
 
 top_layout.addWidget(title_box)
 top_layout.addStretch()
@@ -208,104 +195,38 @@ main_layout.addWidget(top_bar)
 workspace_layout = QHBoxLayout()
 workspace_layout.setSpacing(12)
 
-column_frame_style = """
-    QFrame#bordered_column {
-        border: 2px solid #000000;
-        border-radius: 8px;
-        background-color: #68a858;
-    }
-"""
-
-# Left column
 left_frame = QFrame()
 left_frame.setObjectName("bordered_column")
-left_frame.setStyleSheet(column_frame_style)
-
 left_layout = QVBoxLayout(left_frame)
 left_layout.setContentsMargins(10, 10, 10, 10)
 
 py_label = QLabel("Python 3.14")
-py_label.setStyleSheet("font-weight: bold; font-size: 14px; border: none; background: transparent; color: #132a0e;")
 left_layout.addWidget(py_label)
 
 input_editor = QPlainTextEdit()
-input_editor.setStyleSheet("""
-    background-color: #ecffe7;
-    color: #000000;
-    border: 2px solid #000000;
-    border-radius: 4px;
-    font-family: "Consolas";
-    font-size: 14px;
-""")
 input_editor.setPlaceholderText("Enter your Python code here...")
+py_highlighter = PythonHighlighter(input_editor.document())
 left_layout.addWidget(input_editor)
 
-# Center column
 center_layout = QVBoxLayout()
 center_layout.addStretch()
 translate_btn = QPushButton("Translate →")
-translate_btn.setStyleSheet("""
-    QPushButton {
-        background-color: #ffffff;
-        color: #000000;
-        border: 2px solid #000000;
-        border-radius: 6px;
-        padding: 10px 16px;
-        font-weight: bold;
-        font-size: 14px;
-    }
-    QPushButton:hover {
-        background-color: #2d5a27;
-        color: #ffffff;
-    }
-""")
 center_layout.addWidget(translate_btn)
 center_layout.addStretch()
 
-# Right column
 right_frame = QFrame()
 right_frame.setObjectName("bordered_column")
-right_frame.setStyleSheet(column_frame_style)
-
 right_layout = QVBoxLayout(right_frame)
 right_layout.setContentsMargins(10, 10, 10, 10)
 
 lang_combo = QComboBox()
-lang_combo.addItems(["C++ (Basic)", "C# (soon)", "C (soon)", "Delphi (soon)"])
-lang_combo.setStyleSheet("""
-    QComboBox {
-        background-color: #ffffff;
-        color: #000000;
-        border: 2px solid #000000;
-        border-radius: 4px;
-        padding: 4px 8px;
-        font-weight: bold;
-    }
-    QComboBox:hover {
-        background-color: #2d5a27;
-        color: #ffffff;
-    }
-    QComboBox QAbstractItemView {
-        background-color: #ecffe7;
-        color: #000000;
-        border: 2px solid #000000;
-        selection-background-color: #68a858;
-        selection-color: #ffffff;
-    }
-""")
+lang_combo.addItems(["C++", "Python", "C# (soon)", "C (soon)", "Delphi (soon)"])
 right_layout.addWidget(lang_combo)
 
 output_editor = QPlainTextEdit()
-output_editor.setStyleSheet("""
-    background-color: #ecffe7;
-    color: #000000;
-    border: 2px solid #000000;
-    border-radius: 4px;
-    font-family: "Consolas";
-    font-size: 14px;
-""")
 output_editor.setReadOnly(True)
-output_editor.setPlaceholderText("Your translated code will appear here...")
+output_editor.setPlaceholderText("Your translated code or output will appear here...")
+cpp_highlighter = CppHighlighter(output_editor.document())
 right_layout.addWidget(output_editor)
 
 workspace_layout.addWidget(left_frame)
@@ -313,29 +234,209 @@ workspace_layout.addLayout(center_layout)
 workspace_layout.addWidget(right_frame)
 main_layout.addLayout(workspace_layout)
 
-# --- MENU & HISTORY LOGIC ---
+# --- SMOOTH GRADIENT THEME ENGINE ---
+active_palette = dict(THEMES["Basic"])
+
+def render_palette(t: dict):
+    converter_screen.setStyleSheet(f"background-color: {t['bg']}; color: {t['text']};")
+    content_widget.setStyleSheet(f"background-color: {t['bg']};")
+
+    top_bar.setStyleSheet(f"""
+        QFrame#top_bar {{
+            background-color: {t['bg']};
+            border: 2px solid {t['border']};
+            border-radius: 6px;
+        }}
+    """)
+    title_box.setStyleSheet(f"""
+        QFrame {{
+            background-color: {t['panel']};
+            border-right: 2px solid {t['border']};
+            border-top-left-radius: 4px;
+            border-bottom-left-radius: 4px;
+        }}
+    """)
+    title_label.setStyleSheet(
+        f'font-family: "Comic Sans MS"; font-size: 16px; font-weight: bold; color: {t["text"]}; border: none;'
+    )
+    clock_box.setStyleSheet(f"""
+        QFrame {{
+            background-color: {t['panel']};
+            border: none;
+        }}
+    """)
+    time_label.setStyleSheet(f"""
+        font-family: "Consolas";
+        font-size: 14px;
+        font-weight: bold;
+        color: {t['text']};
+        padding: 6px 14px;
+        border-left: 2px solid {t['border']};
+        border-right: 2px solid {t['border']};
+    """)
+    date_label.setStyleSheet(f"""
+        font-family: "Consolas";
+        font-size: 14px;
+        font-weight: bold;
+        color: {t['text']};
+        padding: 6px 14px;
+        border-right: 2px solid {t['border']};
+    """)
+
+    combo_style = f"""
+        QComboBox {{
+            background-color: {t['btn_bg']};
+            color: {t['btn_fg']};
+            border: 2px solid {t['border']};
+            border-radius: 6px;
+            padding: 4px 12px;
+            font-family: "Segoe UI";
+            font-size: 13px;
+            font-weight: bold;
+            min-width: 115px;
+        }}
+        QComboBox:hover {{
+            background-color: {t['btn_hover_bg']};
+            color: {t['btn_hover_fg']};
+        }}
+        QComboBox QAbstractItemView {{
+            background-color: {t['editor_bg']};
+            color: {t['editor_fg']};
+            border: 2px solid {t['border']};
+            selection-background-color: {t['btn_hover_bg']};
+            selection-color: {t['btn_hover_fg']};
+        }}
+    """
+    menu_combo.setStyleSheet(combo_style)
+    lang_combo.setStyleSheet(combo_style)
+
+    column_style = f"""
+        QFrame#bordered_column {{
+            border: 2px solid {t['border']};
+            border-radius: 8px;
+            background-color: {t['panel']};
+        }}
+    """
+    left_frame.setStyleSheet(column_style)
+    right_frame.setStyleSheet(column_style)
+
+    py_label.setStyleSheet(
+        f"font-weight: bold; font-size: 14px; border: none; background: transparent; color: {t['text']};"
+    )
+
+    editor_style = f"""
+        background-color: {t['editor_bg']};
+        color: {t['editor_fg']};
+        border: 2px solid {t['border']};
+        border-radius: 4px;
+        font-family: "Consolas";
+        font-size: 14px;
+    """
+    input_editor.setStyleSheet(editor_style)
+    output_editor.setStyleSheet(editor_style)
+
+    translate_btn.setStyleSheet(f"""
+        QPushButton {{
+            background-color: {t['btn_bg']};
+            color: {t['btn_fg']};
+            border: 2px solid {t['border']};
+            border-radius: 6px;
+            padding: 10px 16px;
+            font-weight: bold;
+            font-size: 14px;
+        }}
+        QPushButton:hover {{
+            background-color: {t['btn_hover_bg']};
+            color: {t['btn_hover_fg']};
+        }}
+    """)
+
+    history_sidebar.apply_theme_styles(t)
+    settings_sidebar.apply_theme_styles(t)
+
+
+def transition_to_theme(theme_name: str):
+    global active_palette
+    start_p = dict(active_palette)
+    target_p = dict(THEMES.get(theme_name, THEMES["Basic"]))
+
+    py_highlighter.set_dark_mode(target_p["dark_syntax"])
+    if lang_combo.currentText() != "Python":
+        cpp_highlighter.set_dark_mode(target_p["dark_syntax"])
+
+    if hasattr(window, "theme_anim") and window.theme_anim.state() == QVariantAnimation.Running:
+        window.theme_anim.stop()
+
+    window.theme_anim = QVariantAnimation()
+    window.theme_anim.setDuration(450)
+    window.theme_anim.setStartValue(0.0)
+    window.theme_anim.setEndValue(1.0)
+    window.theme_anim.setEasingCurve(QEasingCurve.InOutCubic)
+
+    color_keys = [
+        "bg", "panel", "editor_bg", "editor_fg", "text", "border",
+        "btn_bg", "btn_fg", "btn_hover_bg", "btn_hover_fg", "item_bg", "item_hover"
+    ]
+
+    def on_step(progress):
+        global active_palette
+        blended = {}
+        for k in color_keys:
+            blended[k] = lerp_hex_color(start_p[k], target_p[k], progress)
+        blended["dark_syntax"] = target_p["dark_syntax"]
+        active_palette = blended
+        render_palette(blended)
+
+    window.theme_anim.valueChanged.connect(on_step)
+    window.theme_anim.start()
+
+
+settings_sidebar.theme_selected.connect(transition_to_theme)
+render_palette(active_palette)
+
+# --- TRANSPILER, PYTHON RUNNER, MENU & HISTORY LOGIC ---
+cpp_transpiler = CppTranspiler()
+
+def on_target_lang_changed(text: str):
+    if text == "Python":
+        translate_btn.setText("Run ▶")
+        output_editor.setPlaceholderText("Program execution output will appear here...")
+        cpp_highlighter.setDocument(None)
+    else:
+        translate_btn.setText("Translate →")
+        output_editor.setPlaceholderText("Your translated code will appear here...")
+        cpp_highlighter.setDocument(output_editor.document())
+        t = THEMES.get(settings_sidebar.current_theme, THEMES["Basic"])
+        cpp_highlighter.set_dark_mode(t["dark_syntax"])
+
+lang_combo.currentTextChanged.connect(on_target_lang_changed)
 
 def handle_menu_selection(index):
     selected = menu_combo.itemText(index)
     if selected == "History":
         history_sidebar.toggle_panel()
+    elif selected == "Settings":
+        settings_sidebar.toggle_panel()
     menu_combo.blockSignals(True)
     menu_combo.setCurrentIndex(0)
     menu_combo.blockSignals(False)
 
 menu_combo.activated.connect(handle_menu_selection)
 
-cpp_transpiler = CppTranspiler()
-
 def handle_translate():
     code = input_editor.toPlainText().strip()
     target_lang = lang_combo.currentText()
 
     if not code:
-        output_editor.setPlainText("// Enter Python code on the left to translate")
+        output_editor.setPlainText("// Enter Python code on the left first")
         return
 
-    if target_lang.startswith("C++"):
+    if target_lang == "Python":
+        out_text, success = run_python_code(code)
+        output_editor.setPlainText(out_text)
+        if not success:
+            return
+    elif target_lang.startswith("C++"):
         result = cpp_transpiler.transpile(code)
         output_editor.setPlainText(result.code)
         if not result.success:
@@ -343,10 +444,12 @@ def handle_translate():
     else:
         result_text = f"// Target: {target_lang}\n// Translation engine coming soon...\n\n{code}"
         output_editor.setPlainText(result_text)
+
     final_code = output_editor.toPlainText()
     first_line = code.splitlines()[0][:20]
     time_tag = QDateTime.currentDateTime().toString("HH:mm")
-    entry_title = f"[{time_tag}] {first_line}..."
+    mode_tag = "RUN" if target_lang == "Python" else "C++"
+    entry_title = f"[{time_tag} {mode_tag}] {first_line}..."
 
     history_sidebar.add_entry(entry_title, code, target_lang, final_code)
 
@@ -354,10 +457,10 @@ translate_btn.clicked.connect(handle_translate)
 
 def load_chat_from_history(data):
     input_editor.setPlainText(data["source_code"])
-    output_editor.setPlainText(data["translated_code"])
     index = lang_combo.findText(data["target_lang"])
     if index >= 0:
         lang_combo.setCurrentIndex(index)
+    output_editor.setPlainText(data["translated_code"])
 
 history_sidebar.chat_selected.connect(load_chat_from_history)
 
