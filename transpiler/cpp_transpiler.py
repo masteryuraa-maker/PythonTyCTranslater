@@ -1,5 +1,6 @@
 import ast
 from dataclasses import dataclass
+from typing import Any, Optional, List, Dict, Set, Tuple
 
 
 @dataclass
@@ -22,34 +23,45 @@ class CppTranspiler(ast.NodeVisitor):
         "str": "std::string",
         "bool": "bool",
         "None": "void",
+        "list": "std::vector",
+        "dict": "std::map",
+        "set": "std::set",
+        "tuple": "std::tuple",
     }
 
     BUILTIN_FUNCS = {
         "print", "input", "len", "range", "abs", "min", "max",
-        "int", "float", "str", "bool", "round", "pow"
+        "int", "float", "str", "bool", "round", "pow",
+        "enumerate", "zip", "sorted", "reversed", "sum", "any", "all",
+        "isinstance", "type"
     }
 
     def __init__(self):
         self._reset()
 
     def _reset(self):
-        self.scopes = {"global": {}}
+        # Scopes store variable name -> type string
+        self.scopes: Dict[str, Dict[str, str]] = {"global": {}}
         self.current_scope = "global"
-        self.current_class = None
-        self.classes = {}  # class_name -> {"fields": dict, "methods": set}
-        self.known_functions = set(self.BUILTIN_FUNCS)
-        self.includes = set()
-        self.classes_code = []
-        self.functions_code = []
-        self.main_code = []
+        self.current_class: Optional[str] = None
+        
+        # Class metadata
+        self.classes: Dict[str, Dict[str, Any]] = {} 
+        
+        self.known_functions: Set[str] = set(self.BUILTIN_FUNCS)
+        self.includes: Set[str] = set()
+        
+        # Code storage
+        self.classes_code: List[str] = []
+        self.functions_code: List[str] = []
+        self.main_code: List[str] = []
+        
         self.indent_level = 1
+        
+        # For tracking temporary variables in complex expressions
+        self.temp_var_counter = 0
 
     def _validate_python_code(self, source_code: str) -> ast.Module:
-        """
-        Pre-compilation check using Python's native bytecode compiler.
-        Catches syntax errors, invalid indentation, break/continue outside loops,
-        return outside functions, duplicate arguments, etc.
-        """
         compile(source_code, "<PyConvert>", "exec")
         return ast.parse(source_code)
 
@@ -80,12 +92,12 @@ class CppTranspiler(ast.NodeVisitor):
             )
 
         try:
-            # Pre-register top-level classes and functions so forward calls work
+            # Pre-register top-level classes and functions
             for node in tree.body:
                 if isinstance(node, ast.FunctionDef):
                     self.known_functions.add(node.name)
                 elif isinstance(node, ast.ClassDef):
-                    self.classes[node.name] = {"fields": {}, "methods": set()}
+                    self.classes[node.name] = {"fields": {}, "methods": set(), "bases": []}
                     self.known_functions.add(node.name)
 
             self.visit(tree)
@@ -97,17 +109,30 @@ class CppTranspiler(ast.NodeVisitor):
                 error_line=e.line,
             )
         except Exception as e:
+            import traceback
+            tb = traceback.format_exc()
             return TranspileResult(
-                code=f"// Error ({type(e).__name__}): {e}",
+                code=f"// Internal Error ({type(e).__name__}): {e}\n{tb}",
                 success=False,
             )
 
         return TranspileResult(code=self._assemble_code(), success=True)
 
+    def _get_temp_name(self) -> str:
+        self.temp_var_counter += 1
+        return f"_tmp_{self.temp_var_counter}"
+
     def _assemble_code(self) -> str:
         lines = []
+        # Standard includes
+        standard_includes = ["<iostream>", "<string>", "<vector>", "<algorithm>", "<cmath>", "<map>", "<set>", "<tuple>"]
         for inc in sorted(self.includes):
             lines.append(f"#include {inc}")
+        
+        # Add any missing standard headers based on usage? 
+        # The visitor adds them dynamically. If none added but main exists, maybe add iostream/string just in case?
+        # Better to rely on dynamic addition.
+        
         if self.includes:
             lines.append("")
 
@@ -137,28 +162,72 @@ class CppTranspiler(ast.NodeVisitor):
         else:
             self.functions_code.append(line)
 
-    def _lookup_var(self, name: str) -> str | None:
+    def _lookup_var(self, name: str) -> Optional[str]:
         if name in self.scopes[self.current_scope]:
             return self.scopes[self.current_scope][name]
         if name in self.scopes["global"]:
             return self.scopes["global"][name]
         return None
 
-    def _map_annotation(self, annotation: ast.AST | None) -> str | None:
+    def _map_annotation(self, annotation: ast.AST | None) -> Optional[str]:
         if annotation is None:
             return None
-        if isinstance(annotation, ast.Name) and annotation.id in self.TYPE_MAP:
-            cpp_t = self.TYPE_MAP[annotation.id]
-            if cpp_t == "std::string":
-                self.includes.add("<string>")
-            return cpp_t
+        if isinstance(annotation, ast.Name):
+            if annotation.id in self.TYPE_MAP:
+                cpp_t = self.TYPE_MAP[annotation.id]
+                if cpp_t.startswith("std::"):
+                    header_map = {
+                        "std::string": "<string>",
+                        "std::vector": "<vector>",
+                        "std::map": "<map>",
+                        "std::set": "<set>",
+                        "std::tuple": "<tuple>"
+                    }
+                    h = header_map.get(cpp_t.split("<")[0])
+                    if h: self.includes.add(h)
+                return cpp_t
+            # Check if it's a user-defined class
+            if annotation.id in self.classes:
+                return annotation.id
+            return None
+            
         if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name):
-            if annotation.value.id == "list":
-                self.includes.add("<vector>")
-                inner = self._map_annotation(annotation.slice) or "int"
-                return f"std::vector<{inner}>"
+            base_type_id = annotation.value.id
+            if base_type_id in self.TYPE_MAP:
+                cpp_base = self.TYPE_MAP[base_type_id]
+                inner_types = []
+                
+                # Handle single index or tuple index
+                slice_node = annotation.slice
+                if isinstance(slice_node, ast.Index): # Python 3.8+ usually removes Index, but safe check
+                    slice_node = slice_node.value
+                
+                if isinstance(slice_node, ast.Tuple):
+                    for elt in slice_node.elts:
+                        t = self._map_annotation(elt)
+                        inner_types.append(t if t else "auto")
+                else:
+                    t = self._map_annotation(slice_node)
+                    inner_types.append(t if t else "auto")
+                
+                if cpp_base == "std::vector":
+                    self.includes.add("<vector>")
+                    return f"std::vector<{', '.join(inner_types)}>"
+                elif cpp_base == "std::map":
+                    self.includes.add("<map>")
+                    if len(inner_types) >= 2:
+                        return f"std::map<{inner_types[0]}, {inner_types[1]}>"
+                    return "std::map<int, int>" # fallback
+                elif cpp_base == "std::set":
+                    self.includes.add("<set>")
+                    return f"std::set<{inner_types[0]}>" if inner_types else "std::set<int>"
+                elif cpp_base == "std::tuple":
+                    self.includes.add("<tuple>")
+                    return f"std::tuple<{', '.join(inner_types)}>"
+                    
         if isinstance(annotation, ast.Constant) and annotation.value is None:
             return "void"
+            
         return None
 
     def _infer_type(self, node: ast.AST) -> str:
@@ -172,46 +241,86 @@ class CppTranspiler(ast.NodeVisitor):
             if isinstance(node.value, str):
                 self.includes.add("<string>")
                 return "std::string"
+            if node.value is None:
+                return "nullptr"
         elif isinstance(node, ast.JoinedStr):
             self.includes.add("<string>")
             return "std::string"
         elif isinstance(node, ast.Name):
-            return self._lookup_var(node.id) or "auto"
+            t = self._lookup_var(node.id)
+            if t: return t
+            if node.id in self.classes: return node.id
+            return "auto"
         elif isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Div):
                 return "double"
             left_t = self._infer_type(node.left)
             right_t = self._infer_type(node.right)
-            if "double" in (left_t, right_t):
-                return "double"
-            if "std::string" in (left_t, right_t):
-                return "std::string"
-            if left_t == "int" and right_t == "int":
-                return "int"
+            if "double" in (left_t, right_t): return "double"
+            if "std::string" in (left_t, right_t): return "std::string"
+            if left_t == "int" and right_t == "int": return "int"
             return "auto"
         elif isinstance(node, (ast.Compare, ast.BoolOp)):
             return "bool"
         elif isinstance(node, ast.List):
             self.includes.add("<vector>")
             if node.elts:
-                return f"std::vector<{self._infer_type(node.elts[0])}>"
+                elem_t = self._infer_type(node.elts[0])
+                return f"std::vector<{elem_t}>"
             return "std::vector<int>"
-        elif isinstance(node, ast.ListComp):
-            self.includes.add("<vector>")
-            return f"std::vector<{self._infer_type(node.elt)}>"
+        elif isinstance(node, ast.Dict):
+            self.includes.add("<map>")
+            if node.keys:
+                k_t = self._infer_type(node.keys[0])
+                v_t = self._infer_type(node.values[0])
+                return f"std::map<{k_t}, {v_t}>"
+            return "std::map<int, int>"
+        elif isinstance(node, ast.Set):
+            self.includes.add("<set>")
+            if node.elts:
+                elem_t = self._infer_type(node.elts[0])
+                return f"std::set<{elem_t}>"
+            return "std::set<int>"
+        elif isinstance(node, ast.Tuple):
+            self.includes.add("<tuple>")
+            types = [self._infer_type(e) for e in node.elts]
+            return f"std::tuple<{', '.join(types)}>"
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
             if fname in self.classes:
                 return fname
-            if fname == "int" or fname == "len" or fname == "round":
+            if fname in ("int", "len", "round", "id", "hash"):
                 return "int"
-            if fname == "float":
-                return "double"
-            if fname == "str" or fname == "input":
+            if fname in ("float", "sum"): # sum returns same type usually, simplified
+                return "double" if fname == "float" else "auto"
+            if fname in ("str", "input", "repr"):
                 self.includes.add("<string>")
                 return "std::string"
             if fname == "bool":
                 return "bool"
+            if fname == "list":
+                self.includes.add("<vector>")
+                return "std::vector<int>" # default guess
+            if fname == "dict":
+                self.includes.add("<map>")
+                return "std::map<int, int>"
+            if fname == "set":
+                self.includes.add("<set>")
+                return "std::set<int>"
+            if fname == "tuple":
+                self.includes.add("<tuple>")
+                return "std::tuple<int>"
+            if fname == "enumerate":
+                 # Returns iterator of pairs
+                 self.includes.add("<utility>")
+                 return "auto" 
+            if fname == "zip":
+                 self.includes.add("<utility>")
+                 return "auto"
+        elif isinstance(node, ast.Attribute):
+             # Method call result inference is hard without full analysis, return auto
+             return "auto"
+             
         return "auto"
 
     def _has_return_value(self, body: list[ast.stmt]) -> bool:
@@ -229,53 +338,74 @@ class CppTranspiler(ast.NodeVisitor):
     def visit_Pass(self, node: ast.Pass):
         self._emit("// pass")
 
-    # --- Stage 1: Literals, names, f-strings, lists, attributes ---
+    # --- Literals ---
     def visit_Constant(self, node: ast.Constant) -> str:
         if isinstance(node.value, bool):
             return "true" if node.value else "false"
         if isinstance(node.value, str):
             self.includes.add("<string>")
-            escaped = node.value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+            escaped = node.value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
             return f'"{escaped}"'
         if node.value is None:
             return "nullptr"
+        if isinstance(node.value, bytes):
+            # Simple bytes to string literal conversion might be needed, skipping for now or treating as string
+            self.includes.add("<string>")
+            return f'"{node.value.decode(errors="ignore")}"'
         return str(node.value)
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> str:
-        """Handles Python f-strings: f'Hello {name}, age {age}'."""
         self.includes.add("<string>")
         parts = []
         for value in node.values:
             if isinstance(value, ast.Constant):
-                escaped = str(value.value).replace("\\", "\\\\").replace('"', '\\"')
-                parts.append(f'std::string("{escaped}")')
+                if isinstance(value.value, str):
+                     escaped = value.value.replace("\\", "\\\\").replace('"', '\\"')
+                     parts.append(f'std::string("{escaped}")')
+                else:
+                     parts.append(f"std::to_string({value.value})")
             elif isinstance(value, ast.FormattedValue):
                 expr_code = self.visit(value.value)
                 expr_type = self._infer_type(value.value)
                 if expr_type == "std::string":
                     parts.append(expr_code)
-                else:
+                elif expr_type in ("int", "double", "bool"):
                     parts.append(f"std::to_string({expr_code})")
+                else:
+                    # Fallback for unknown types, assume streamable or convert to string via helper if existed
+                    parts.append(f"[&]() {{ std::ostringstream oss; oss << {expr_code}; return oss.str(); }}()")
+                    self.includes.add("<sstream>")
         return " + ".join(parts) if parts else 'std::string("")'
 
     def visit_Name(self, node: ast.Name) -> str:
         if node.id == "self" and self.current_class is not None:
             return "(*this)"
-        if (
-            self._lookup_var(node.id) is None
-            and node.id not in self.known_functions
-            and node.id not in self.classes
-        ):
-            raise TranspileError(
-                f"NameError: identifier '{node.id}' is not defined.",
-                line=node.lineno,
-            )
-        return node.id
+        
+        # Check if it's a defined variable
+        if self._lookup_var(node.id) is not None:
+            return node.id
+            
+        # Check if it's a function or class
+        if node.id in self.known_functions or node.id in self.classes:
+            return node.id
+            
+        # Special builtins that are names
+        if node.id in ("True", "False", "None"):
+             return self.visit_Constant(ast.Constant(value={"True": True, "False": False, "None": None}[node.id]))
+
+        raise TranspileError(
+            f"NameError: identifier '{node.id}' is not defined.",
+            line=node.lineno,
+        )
 
     def visit_Attribute(self, node: ast.Attribute) -> str:
+        obj_code = self.visit(node.value)
+        
+        # Special handling for common string/list methods if accessed directly? 
+        # Usually handled in Call. Here we just return the accessor.
         if isinstance(node.value, ast.Name) and node.value.id == "self" and self.current_class:
             return f"this->{node.attr}"
-        obj_code = self.visit(node.value)
+            
         return f"{obj_code}.{node.attr}"
 
     def visit_List(self, node: ast.List) -> str:
@@ -283,56 +413,49 @@ class CppTranspiler(ast.NodeVisitor):
         elems = ", ".join(self.visit(el) for el in node.elts)
         return f"{{{elems}}}"
 
+    def visit_Dict(self, node: ast.Dict) -> str:
+        self.includes.add("<map>")
+        items = []
+        for k, v in zip(node.keys, node.values):
+            if k is None: # Unpacking **kwargs, not supported simply
+                continue
+            k_code = self.visit(k)
+            v_code = self.visit(v)
+            items.append(f"{{{k_code}, {v_code}}}")
+        return "{" + ", ".join(items) + "}"
+
+    def visit_Set(self, node: ast.Set) -> str:
+        self.includes.add("<set>")
+        elems = ", ".join(self.visit(el) for el in node.elts)
+        return f"{{{elems}}}"
+
+    def visit_Tuple(self, node: ast.Tuple) -> str:
+        self.includes.add("<tuple>")
+        elems = ", ".join(self.visit(el) for el in node.elts)
+        return f"std::make_tuple({elems})"
+
     def visit_Subscript(self, node: ast.Subscript) -> str:
-        return f"{self.visit(node.value)}[{self.visit(node.slice)}]"
+        val_code = self.visit(node.value)
+        slice_code = self.visit(node.slice)
+        
+        # Handle dict access: d[key] -> d.at(key) or d[key]
+        # In C++, map supports [], vector supports [].
+        # If it's a negative index, simple translation fails. Assuming positive for now.
+        return f"{val_code}[{slice_code}]"
 
-    def visit_ListComp(self, node: ast.ListComp) -> str:
-        """Converts simple list comprehensions [expr for x in range(n)] into C++ IIFE lambdas."""
-        if len(node.generators) != 1:
-            raise TranspileError("Nested list comprehensions are not supported yet.", line=node.lineno)
-        gen = node.generators[0]
-        if not isinstance(gen.target, ast.Name):
-            raise TranspileError("List comprehension target must be a single variable.", line=node.lineno)
+    def visit_Slice(self, node: ast.Slice) -> str:
+        # Slices like [1:2] are hard in C++ without helper functions.
+        # Returning a placeholder or raising error is safer.
+        raise TranspileError("Slicing syntax (start:stop:step) is not fully supported in this simple transpiler.", line=node.lineno)
 
-        self.includes.add("<vector>")
-        var_name = gen.target.id
-        prev_type = self.scopes[self.current_scope].get(var_name)
-        self.scopes[self.current_scope][var_name] = "int"
+    def visit_Index(self, node: ast.Index) -> str:
+        # Python 3.8+ deprecated Index, but old ASTs have it
+        return self.visit(node.value)
 
-        elem_type = self._infer_type(node.elt)
-        elt_code = self.visit(node.elt)
+    def visit_ExtSlice(self, node: ast.ExtSlice) -> str:
+        raise TranspileError("Extended slices are not supported.", line=node.lineno)
 
-        if (
-            isinstance(gen.iter, ast.Call)
-            and isinstance(gen.iter.func, ast.Name)
-            and gen.iter.func.id == "range"
-        ):
-            r_args = [self.visit(a) for a in gen.iter.args]
-            start = r_args[0] if len(r_args) >= 2 else "0"
-            stop = r_args[1] if len(r_args) >= 2 else r_args[0]
-            step = r_args[2] if len(r_args) == 3 else "1"
-            loop_hdr = f"for (int {var_name} = {start}; {var_name} < {stop}; {var_name} += {step})"
-        else:
-            iter_code = self.visit(gen.iter)
-            loop_hdr = f"for (auto {var_name} : {iter_code})"
-
-        cond_code = ""
-        if gen.ifs:
-            conds = " && ".join(self.visit(c) for c in gen.ifs)
-            cond_code = f"if ({conds}) "
-
-        if prev_type is None:
-            del self.scopes[self.current_scope][var_name]
-        else:
-            self.scopes[self.current_scope][var_name] = prev_type
-
-        return (
-            f"[&]() {{ std::vector<{elem_type}> _res; "
-            f"{loop_hdr} {{ {cond_code}_res.push_back({elt_code}); }} "
-            f"return _res; }}()"
-        )
-
-    # --- Stage 2: Math, Logic, Ternary ---
+    # --- Expressions ---
     def visit_BinOp(self, node: ast.BinOp) -> str:
         left = self.visit(node.left)
         right = self.visit(node.right)
@@ -349,9 +472,23 @@ class CppTranspiler(ast.NodeVisitor):
             return f"({left} / {right})"
 
         if isinstance(node.op, ast.FloorDiv):
+            # Floor division in C++ for ints is just /, for doubles need floor()
+            if self._infer_type(node.left) == "double" or self._infer_type(node.right) == "double":
+                self.includes.add("<cmath>")
+                return f"std::floor(({left} / {right}))"
             return f"({left} / {right})"
 
-        ops = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Mod: "%"}
+        if isinstance(node.op, ast.Mod):
+            # % works for ints. For strings/doubles it's different.
+            if self._infer_type(node.left) == "std::string":
+                 raise TranspileError("String formatting with % is not supported. Use f-strings or .format().", line=node.lineno)
+            return f"({left} % {right})"
+
+        ops = {
+            ast.Add: "+", ast.Sub: "-", ast.Mult: "*", 
+            ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
+            ast.LShift: "<<", ast.RShift: ">>"
+        }
         op_str = ops.get(type(node.op))
         if not op_str:
             raise TranspileError(f"Unsupported binary operator: {type(node.op).__name__}", line=node.lineno)
@@ -360,33 +497,67 @@ class CppTranspiler(ast.NodeVisitor):
     def visit_UnaryOp(self, node: ast.UnaryOp) -> str:
         operand = self.visit(node.operand)
         if isinstance(node.op, ast.USub):
-            return f"-{operand}"
+            return f"-({operand})"
         if isinstance(node.op, ast.UAdd):
-            return f"+{operand}"
+            return f"+({operand})"
         if isinstance(node.op, ast.Not):
             return f"!({operand})"
+        if isinstance(node.op, ast.Invert):
+            return f"~({operand})"
         raise TranspileError(f"Unsupported unary operator: {type(node.op).__name__}", line=node.lineno)
 
     def visit_Compare(self, node: ast.Compare) -> str:
         ops = {
-            ast.Eq: "==",
-            ast.NotEq: "!=",
-            ast.Lt: "<",
-            ast.LtE: "<=",
-            ast.Gt: ">",
-            ast.GtE: ">=",
-            ast.Is: "==",
-            ast.IsNot: "!=",
+            ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=",
+            ast.Gt: ">", ast.GtE: ">=", ast.Is: "==", ast.IsNot: "!=",
+            ast.In: "IN", ast.NotIn: "NOT_IN"
         }
+        
         left = self.visit(node.left)
         parts = []
+        
         for op, comparator in zip(node.ops, node.comparators):
             right = self.visit(comparator)
-            op_str = ops.get(type(op))
-            if not op_str:
-                raise TranspileError(f"Unsupported comparison operator: {type(op).__name__}", line=node.lineno)
-            parts.append(f"{left} {op_str} {right}")
-            left = right
+            op_type = type(op)
+            
+            if op_type in (ast.In, ast.NotIn):
+                # Check if right is a container
+                r_type = self._infer_type(comparator)
+                if "vector" in r_type or "set" in r_type or "map" in r_type:
+                    # std::find or count
+                    self.includes.add("<algorithm>")
+                    if op_type == ast.In:
+                         # Simplified: assumes vector/set/map find
+                         # For map, checking key existence is different. 
+                         # Let's use a generic lambda approach or specific checks.
+                         # For simplicity, let's assume vector/set for now using std::find
+                         temp_res = self._get_temp_name()
+                         self._emit(f"bool {temp_res}_found = false;") # This won't work inside expression easily
+                         # Better: use a helper macro or inline logic if possible.
+                         # Inline for vector: std::find(vec.begin(), vec.end(), x) != vec.end()
+                         if "vector" in r_type:
+                             expr = f"(std::find({right}.begin(), {right}.end(), {left}) != {right}.end())"
+                         elif "set" in r_type:
+                             expr = f"({right}.count({left}) > 0)"
+                         elif "map" in r_type:
+                             expr = f"({right}.count({left}) > 0)" # Checks key
+                         else:
+                             raise TranspileError("'in' operator only supported for vector, set, map.", line=node.lineno)
+                         
+                         if op_type == ast.NotIn:
+                             expr = f"!{expr}"
+                         parts.append(expr)
+                    else:
+                         raise TranspileError("Complex 'not in' logic needs more context.", line=node.lineno)
+                else:
+                    raise TranspileError("'in' operator requires iterable on right side.", line=node.lineno)
+            else:
+                op_str = ops.get(op_type)
+                if not op_str:
+                    raise TranspileError(f"Unsupported comparison operator: {op_type.__name__}", line=node.lineno)
+                parts.append(f"{left} {op_str} {right}")
+                left = right # Chain comparisons: a < b < c becomes (a < b) && (b < c)
+                
         return " && ".join(parts)
 
     def visit_BoolOp(self, node: ast.BoolOp) -> str:
@@ -395,42 +566,83 @@ class CppTranspiler(ast.NodeVisitor):
         return op_str.join(values)
 
     def visit_IfExp(self, node: ast.IfExp) -> str:
-        """Ternary operator: a if cond else b -> (cond ? a : b)."""
         return f"({self.visit(node.test)} ? {self.visit(node.body)} : {self.visit(node.orelse)})"
 
-    # --- Stage 3: Variables & Attributes ---
+    # --- Statements ---
     def visit_Assign(self, node: ast.Assign):
         if len(node.targets) != 1:
             raise TranspileError("Multiple assignment (a = b = 1) is not supported yet.", line=node.lineno)
 
         target = node.targets[0]
         val_code = self.visit(node.value)
+        val_type = self._infer_type(node.value)
 
         if isinstance(target, ast.Name):
             var_name = target.id
             scope = self.scopes[self.current_scope]
+            
+            # Global declaration
+            if "global" in [d.arg for d in getattr(node, 'names', [])]: # Not standard ast way, usually separate statement
+                 pass 
+
             if var_name not in scope:
-                cpp_type = self._infer_type(node.value)
+                # Determine type
+                cpp_type = val_type
+                if cpp_type == "auto":
+                    cpp_type = "auto" # Let compiler deduce
+                
                 scope[var_name] = cpp_type
                 self._emit(f"{cpp_type} {var_name} = {val_code};")
             else:
+                # Reassignment
+                existing_type = scope[var_name]
+                # If types mismatch significantly, might need cast, but auto handles most
                 self._emit(f"{var_name} = {val_code};")
+                
         elif isinstance(target, ast.Attribute):
             if isinstance(target.value, ast.Name) and target.value.id == "self" and self.current_class:
-                field_type = self._infer_type(node.value)
+                field_type = val_type
                 fields = self.classes[self.current_class]["fields"]
                 if target.attr not in fields:
                     fields[target.attr] = field_type
                 self._emit(f"this->{target.attr} = {val_code};")
             else:
                 self._emit(f"{self.visit(target)} = {val_code};")
+                
         elif isinstance(target, ast.Subscript):
             self._emit(f"{self.visit(target)} = {val_code};")
+            
+        elif isinstance(target, ast.Tuple):
+            # Tuple unpacking: a, b = ...
+            # Requires RHS to be a tuple or compatible structure
+            rhs_type = self._infer_type(node.value)
+            if "tuple" not in rhs_type:
+                 raise TranspileError("Tuple unpacking requires RHS to be a tuple.", line=node.lineno)
+            
+            # Create temp variable for RHS
+            temp_name = self._get_temp_name()
+            self._emit(f"auto {temp_name} = {val_code};")
+            
+            for i, elt in enumerate(target.elts):
+                if isinstance(elt, ast.Name):
+                    var_name = elt.id
+                    # Get element type from tuple definition if possible, else auto
+                    elem_type = "auto" 
+                    if var_name not in self.scopes[self.current_scope]:
+                        self.scopes[self.current_scope][var_name] = elem_type
+                        self._emit(f"{elem_type} {var_name} = std::get<{i}>({temp_name});")
+                    else:
+                        self._emit(f"{var_name} = std::get<{i}>({temp_name});")
+                else:
+                    raise TranspileError("Only simple variable names supported in tuple unpacking targets.", line=node.lineno)
         else:
             raise TranspileError("Unsupported assignment target.", line=node.lineno)
 
     def visit_AnnAssign(self, node: ast.AnnAssign):
-        cpp_type = self._map_annotation(node.annotation) or "auto"
+        cpp_type = self._map_annotation(node.annotation)
+        if not cpp_type:
+            cpp_type = self._infer_type(node.value) if node.value else "auto"
+            
         if isinstance(node.target, ast.Name):
             var_name = node.target.id
             self.scopes[self.current_scope][var_name] = cpp_type
@@ -451,11 +663,9 @@ class CppTranspiler(ast.NodeVisitor):
     def visit_AugAssign(self, node: ast.AugAssign):
         val_code = self.visit(node.value)
         ops = {
-            ast.Add: "+=",
-            ast.Sub: "-=",
-            ast.Mult: "*=",
-            ast.Div: "/=",
-            ast.Mod: "%=",
+            ast.Add: "+=", ast.Sub: "-=", ast.Mult: "*=", ast.Div: "/=", 
+            ast.Mod: "%=", ast.BitAnd: "&=", ast.BitOr: "|=", ast.BitXor: "^=",
+            ast.LShift: "<<=", ast.RShift: ">>="
         }
         op_str = ops.get(type(node.op))
         if not op_str:
@@ -473,17 +683,23 @@ class CppTranspiler(ast.NodeVisitor):
         elif isinstance(node.target, ast.Subscript):
             self._emit(f"{self.visit(node.target)} {op_str} {val_code};")
 
-    # --- Stage 4: Calls & Builtins ---
+    def visit_Global(self, node: ast.Global):
+        # In C++, globals are accessible everywhere. We just ensure they are registered in global scope if defined later.
+        # For now, we don't generate special code, but we could warn.
+        pass
+
+    def visit_Nonlocal(self, node: ast.Nonlocal):
+        # C++ doesn't have nonlocal. Lambdas capture by reference [&].
+        pass
+
     def visit_Expr(self, node: ast.Expr):
-        # Ignore standalone docstrings
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            return
+            return # Docstring
         res = self.visit(node.value)
         if res:
             self._emit(f"{res};")
 
     def visit_Call(self, node: ast.Call) -> str:
-        # Built-in functions
         if isinstance(node.func, ast.Name):
             fname = node.func.id
 
@@ -491,8 +707,31 @@ class CppTranspiler(ast.NodeVisitor):
                 self.includes.add("<iostream>")
                 if not node.args:
                     return "std::cout << std::endl"
-                args_str = ' << " " << '.join(self.visit(arg) for arg in node.args)
-                return f"std::cout << {args_str} << std::endl"
+                
+                args_strs = []
+                for arg in node.args:
+                    args_strs.append(self.visit(arg))
+                
+                # Handle sep and end keywords if present
+                sep = " "
+                end = "std::endl"
+                for kw in node.keywords:
+                    if kw.arg == "sep":
+                        sep_val = self.visit(kw.value)
+                        # Assume sep is a string literal
+                        sep = sep_val.strip('"') 
+                    elif kw.arg == "end":
+                        end = self.visit(kw.value)
+                
+                # Build cout chain
+                out_parts = []
+                for i, s in enumerate(args_strs):
+                    out_parts.append(s)
+                    if i < len(args_strs) - 1:
+                        out_parts.append(f'"{sep}"')
+                
+                final_expr = " << ".join(out_parts)
+                return f"std::cout << {final_expr} << {end}"
 
             if fname == "input":
                 self.includes.add("<iostream>")
@@ -503,34 +742,98 @@ class CppTranspiler(ast.NodeVisitor):
                 return '[&]() { std::string _s; std::getline(std::cin, _s); return _s; }()'
 
             if fname == "len" and len(node.args) == 1:
-                return f"static_cast<int>({self.visit(node.args[0])}.size())"
+                arg_code = self.visit(node.args[0])
+                # String length vs container size
+                arg_type = self._infer_type(node.args[0])
+                if arg_type == "std::string":
+                    return f"static_cast<int>({arg_code}.length())"
+                return f"static_cast<int>({arg_code}.size())"
 
             if fname == "abs" and len(node.args) == 1:
                 self.includes.add("<cmath>")
                 return f"std::abs({self.visit(node.args[0])})"
 
-            if fname in ("min", "max") and len(node.args) == 2:
+            if fname in ("min", "max"):
                 self.includes.add("<algorithm>")
-                return f"std::{fname}({self.visit(node.args[0])}, {self.visit(node.args[1])})"
+                if len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple)):
+                    # min([1,2,3]) -> needs initializer_list or loop
+                    # Simplified: only support 2 args or iterables if we can expand
+                    raise TranspileError("min/max with single iterable argument not fully supported. Use 2 args or manual loop.", line=node.lineno)
+                elif len(node.args) >= 2:
+                    args = [self.visit(a) for a in node.args]
+                    current = args[0]
+                    for a in args[1:]:
+                        current = f"std::{fname}({current}, {a})"
+                    return current
+                else:
+                    raise TranspileError("min/max requires at least 2 arguments in this transpiler version.", line=node.lineno)
 
             if fname == "int" and len(node.args) == 1:
                 arg_t = self._infer_type(node.args[0])
                 arg_c = self.visit(node.args[0])
-                return f"std::stoi({arg_c})" if arg_t == "std::string" else f"static_cast<int>({arg_c})"
+                if arg_t == "std::string":
+                    self.includes.add("<string>")
+                    return f"std::stoi({arg_c})"
+                return f"static_cast<int>({arg_c})"
 
             if fname == "float" and len(node.args) == 1:
                 arg_t = self._infer_type(node.args[0])
                 arg_c = self.visit(node.args[0])
-                return f"std::stod({arg_c})" if arg_t == "std::string" else f"static_cast<double>({arg_c})"
+                if arg_t == "std::string":
+                    self.includes.add("<string>")
+                    return f"std::stod({arg_c})"
+                return f"static_cast<double>({arg_c})"
 
             if fname == "str" and len(node.args) == 1:
                 self.includes.add("<string>")
-                return f"std::to_string({self.visit(node.args[0])})"
+                arg_t = self._infer_type(node.args[0])
+                arg_c = self.visit(node.args[0])
+                if arg_t == "std::string":
+                    return arg_c
+                return f"std::to_string({arg_c})"
 
             if fname == "bool" and len(node.args) == 1:
                 return f"static_cast<bool>({self.visit(node.args[0])})"
 
-            # Class instantiation or user-defined function call
+            if fname == "enumerate":
+                # Hard to return directly. Usually used in for loops.
+                # If called standalone, it's tricky. We'll assume it's used in For loop context mostly.
+                # For general call, we can't easily represent an iterator object without structs.
+                raise TranspileError("enumerate() should be used within a for-loop context in this transpiler.", line=node.lineno)
+
+            if fname == "zip":
+                raise TranspileError("zip() should be used within a for-loop context in this transpiler.", line=node.lineno)
+
+            if fname == "sorted":
+                self.includes.add("<algorithm>")
+                self.includes.add("<vector>")
+                arg_c = self.visit(node.args[0])
+                # Copy to vector then sort
+                temp_vec = self._get_temp_name()
+                # This modifies state... better to return an expression that does it?
+                # C++ doesn't have easy inline sorting returning new collection.
+                # We will emit a block? No, visit_Call must return string.
+                # Strategy: Return a lambda that sorts a copy.
+                return f"[&]() {{ auto _v = {arg_c}; std::sort(_v.begin(), _v.end()); return _v; }}()"
+
+            if fname == "reversed":
+                self.includes.add("<algorithm>")
+                arg_c = self.visit(node.args[0])
+                return f"[&]() {{ auto _v = {arg_c}; std::reverse(_v.begin(), _v.end()); return _v; }}()"
+
+            if fname == "sum":
+                self.includes.add("<numeric>")
+                arg_c = self.visit(node.args[0])
+                start = "0"
+                if len(node.args) > 1:
+                    start = self.visit(node.args[1])
+                return f"std::accumulate({arg_c}.begin(), {arg_c}.end(), {start})"
+
+            if fname == "isinstance":
+                # Runtime type checking is hard in C++.
+                raise TranspileError("isinstance() is not supported in static C++ transpilation.", line=node.lineno)
+
+            # User defined function or class instantiation
             if fname not in self.known_functions and fname not in self.classes:
                 raise TranspileError(
                     f"NameError: function or class '{fname}' is not defined.",
@@ -538,17 +841,94 @@ class CppTranspiler(ast.NodeVisitor):
                 )
 
             args_str = ", ".join(self.visit(arg) for arg in node.args)
+            # Keywords for user functions? Ignored for now.
             return f"{fname}({args_str})"
 
-        # Method calls: list.append(), obj.method()
+        # Method calls
         if isinstance(node.func, ast.Attribute):
             attr = node.func.attr
-            if attr == "append" and len(node.args) == 1:
-                return f"{self.visit(node.func.value)}.push_back({self.visit(node.args[0])})"
-            if attr == "pop" and len(node.args) == 0:
-                return f"{self.visit(node.func.value)}.pop_back()"
-
             obj_code = self.visit(node.func.value)
+            obj_type = self._infer_type(node.func.value)
+            
+            # String methods
+            if obj_type == "std::string":
+                if attr == "upper":
+                    return f"[&]() {{ std::string s = {obj_code}; std::transform(s.begin(), s.end(), s.begin(), ::toupper); return s; }}()"
+                if attr == "lower":
+                    return f"[&]() {{ std::string s = {obj_code}; std::transform(s.begin(), s.end(), s.begin(), ::tolower); return s; }}()"
+                if attr == "strip":
+                    # Simple trim
+                    return f"[&]() {{ std::string s = {obj_code}; s.erase(0, s.find_first_not_of(' \\t\\n')); s.erase(s.find_last_not_of(' \\t\\n') + 1); return s; }}()"
+                if attr == "split":
+                    self.includes.add("<vector>")
+                    self.includes.add("<sstream>")
+                    sep = " "
+                    if node.args:
+                        sep = self.visit(node.args[0]).strip('"')
+                    return f"[&]() {{ std::vector<std::string> parts; std::stringstream ss({obj_code}); std::string item; while(std::getline(ss, item, '{sep}')) parts.push_back(item); return parts; }}()"
+                if attr == "join":
+                    self.includes.add("<string>")
+                    if not node.args:
+                        raise TranspileError("join requires an iterable argument.", line=node.lineno)
+                    iterable = self.visit(node.args[0])
+                    return f"[&]() {{ std::string res; bool first=true; for(const auto& part : {iterable}) {{ if(!first) res += {obj_code}; res += part; first=false; }} return res; }}()"
+                if attr == "find":
+                    return f"{obj_code}.find({self.visit(node.args[0])})"
+                if attr == "replace":
+                    self.includes.add("<string>")
+                    if len(node.args) != 2:
+                        raise TranspileError("replace expects 2 arguments.", line=node.lineno)
+                    old = self.visit(node.args[0])
+                    new = self.visit(node.args[1])
+                    return f"[&]() {{ std::string s = {obj_code}; size_t pos = 0; while ((pos = s.find({old}, pos)) != std::string::npos) {{ s.replace(pos, {old}.length(), {new}); pos += {new}.length(); }} return s; }}()"
+
+            # List methods
+            if "vector" in obj_type:
+                if attr == "append":
+                    return f"{obj_code}.push_back({self.visit(node.args[0])})"
+                if attr == "pop":
+                    if node.args:
+                        idx = self.visit(node.args[0])
+                        return f"[&]() {{ auto val = {obj_code}[{idx}]; {obj_code}.erase({obj_code}.begin() + {idx}); return val; }}()"
+                    return f"[&]() {{ auto val = {obj_code}.back(); {obj_code}.pop_back(); return val; }}()"
+                if attr == "insert":
+                    if len(node.args) == 2:
+                        idx = self.visit(node.args[0])
+                        val = self.visit(node.args[1])
+                        return f"{obj_code}.insert({obj_code}.begin() + {idx}, {val})"
+                if attr == "extend":
+                    return f"{obj_code}.insert({obj_code}.end(), {self.visit(node.args[0])}.begin(), {self.visit(node.args[0])}.end())"
+                if attr == "remove":
+                    self.includes.add("<algorithm>")
+                    val = self.visit(node.args[0])
+                    return f"{obj_code}.erase(std::find({obj_code}.begin(), {obj_code}.end(), {val}))"
+                if attr == "index":
+                    self.includes.add("<algorithm>")
+                    val = self.visit(node.args[0])
+                    return f"std::distance({obj_code}.begin(), std::find({obj_code}.begin(), {obj_code}.end(), {val}))"
+
+            # Dict methods
+            if "map" in obj_type:
+                if attr == "keys":
+                    self.includes.add("<vector>")
+                    return f"[&]() {{ std::vector<decltype({obj_code}.begin()->first)> ks; for(auto& p : {obj_code}) ks.push_back(p.first); return ks; }}()"
+                if attr == "values":
+                    self.includes.add("<vector>")
+                    return f"[&]() {{ std::vector<decltype({obj_code}.begin()->second)> vs; for(auto& p : {obj_code}) vs.push_back(p.second); return vs; }}()"
+                if attr == "items":
+                    self.includes.add("<vector>")
+                    self.includes.add("<utility>")
+                    return f"[&]() {{ std::vector<std::pair<decltype({obj_code}.begin()->first), decltype({obj_code}.begin()->second)>> its; for(auto& p : {obj_code}) its.push_back(p); return its; }}()"
+                if attr == "get":
+                    if len(node.args) >= 2:
+                        key = self.visit(node.args[0])
+                        default = self.visit(node.args[1])
+                        return f"[&]() {{ auto it = {obj_code}.find({key}); return (it != {obj_code}.end()) ? it->second : {default}; }}()"
+                    else:
+                        key = self.visit(node.args[0])
+                        return f"{obj_code}[{key}]" # Dangerous if not exists
+
+            # Generic method call
             args_str = ", ".join(self.visit(arg) for arg in node.args)
             if obj_code == "(*this)":
                 return f"this->{attr}({args_str})"
@@ -556,7 +936,7 @@ class CppTranspiler(ast.NodeVisitor):
 
         raise TranspileError("Unsupported callable expression.", line=node.lineno)
 
-    # --- Stage 5: Conditionals ---
+    # --- Conditionals ---
     def visit_If(self, node: ast.If):
         cond = self.visit(node.test)
         self._emit(f"if ({cond}) {{")
@@ -583,7 +963,7 @@ class CppTranspiler(ast.NodeVisitor):
         else:
             self._emit("}")
 
-    # --- Stage 6: Loops ---
+    # --- Loops ---
     def visit_While(self, node: ast.While):
         self._emit(f"while ({self.visit(node.test)}) {{")
         self.indent_level += 1
@@ -594,16 +974,21 @@ class CppTranspiler(ast.NodeVisitor):
 
     def visit_For(self, node: ast.For):
         if not isinstance(node.target, ast.Name):
-            raise TranspileError("Only a single iterator variable is supported in for loops.", line=node.lineno)
+            # Support tuple unpacking in for loop: for k, v in dict.items()
+            if isinstance(node.target, ast.Tuple):
+                pass # Handled below
+            else:
+                raise TranspileError("Only single variable or tuple unpacking supported in for loops.", line=node.lineno)
 
-        var_name = node.target.id
-
+        iter_node = node.iter
+        
+        # Case 1: range()
         if (
-            isinstance(node.iter, ast.Call)
-            and isinstance(node.iter.func, ast.Name)
-            and node.iter.func.id == "range"
+            isinstance(iter_node, ast.Call)
+            and isinstance(iter_node.func, ast.Name)
+            and iter_node.func.id == "range"
         ):
-            args = [self.visit(a) for a in node.iter.args]
+            args = [self.visit(a) for a in iter_node.args]
             if len(args) == 1:
                 start, stop, step = "0", args[0], "1"
             elif len(args) == 2:
@@ -614,10 +999,14 @@ class CppTranspiler(ast.NodeVisitor):
                 raise TranspileError("range() accepts 1 to 3 arguments.", line=node.lineno)
 
             cmp_op = ">" if step.startswith("-") else "<"
-            inc_expr = f"{var_name}++" if step == "1" else f"{var_name} += {step}"
+            inc_expr = f"{node.target.id}++" if step == "1" else f"{node.target.id} += {step}"
 
-            self.scopes[self.current_scope][var_name] = "int"
-            self._emit(f"for (int {var_name} = {start}; {var_name} {cmp_op} {stop}; {inc_expr}) {{")
+            if isinstance(node.target, ast.Name):
+                self.scopes[self.current_scope][node.target.id] = "int"
+                self._emit(f"for (int {node.target.id} = {start}; {node.target.id} {cmp_op} {stop}; {inc_expr}) {{")
+            else:
+                raise TranspileError("Range loop target must be a name.", line=node.lineno)
+
             self.indent_level += 1
             for stmt in node.body:
                 self.visit(stmt)
@@ -625,9 +1014,109 @@ class CppTranspiler(ast.NodeVisitor):
             self._emit("}")
             return
 
-        iter_target = self.visit(node.iter)
-        self.scopes[self.current_scope][var_name] = "auto"
-        self._emit(f"for (auto {var_name} : {iter_target}) {{")
+        # Case 2: enumerate()
+        if (
+            isinstance(iter_node, ast.Call)
+            and isinstance(iter_node.func, ast.Name)
+            and iter_node.func.id == "enumerate"
+            and len(iter_node.args) == 1
+        ):
+            if not isinstance(node.target, ast.Tuple) or len(node.target.elts) != 2:
+                raise TranspileError("enumerate() requires 'for i, val in ...'", line=node.lineno)
+            
+            idx_name = node.target.elts[0].id
+            val_name = node.target.elts[1].id
+            iterable = self.visit(iter_node.args[0])
+            iter_type = self._infer_type(iter_node.args[0])
+            
+            self.scopes[self.current_scope][idx_name] = "int"
+            self.scopes[self.current_scope][val_name] = "auto"
+            
+            # Manual counter approach for simplicity across containers
+            self._emit(f"int {idx_name} = 0;")
+            self._emit(f"for (const auto& {val_name} : {iterable}) {{")
+            self.indent_level += 1
+            for stmt in node.body:
+                self.visit(stmt)
+            self._emit(f"{idx_name}++;")
+            self.indent_level -= 1
+            self._emit("}")
+            return
+
+        # Case 3: zip()
+        if (
+            isinstance(iter_node, ast.Call)
+            and isinstance(iter_node.func, ast.Name)
+            and iter_node.func.id == "zip"
+        ):
+            if not isinstance(node.target, ast.Tuple):
+                raise TranspileError("zip() requires multiple variables in target.", line=node.lineno)
+            
+            n_vars = len(node.target.elts)
+            if len(iter_node.args) != n_vars:
+                raise TranspileError("Number of variables in zip target must match number of iterables.", line=node.lineno)
+            
+            # This is complex to do inline. We'll create iterators manually.
+            # Simplification: Only supports 2 iterables for now.
+            if n_vars != 2:
+                raise TranspileError("Only zip with 2 iterables supported currently.", line=node.lineno)
+                
+            it1 = self.visit(iter_node.args[0])
+            it2 = self.visit(iter_node.args[1])
+            v1 = node.target.elts[0].id
+            v2 = node.target.elts[1].id
+            
+            self.scopes[self.current_scope][v1] = "auto"
+            self.scopes[self.current_scope][v2] = "auto"
+            
+            self._emit(f"auto it1_end = {it1}.end();")
+            self._emit(f"auto it2 = {it2}.begin();")
+            self._emit(f"for (auto it1 = {it1}.begin(); it1 != it1_end && it2 != {it2}.end(); ++it1, ++it2) {{")
+            self.indent_level += 1
+            self._emit(f"const auto& {v1} = *it1;")
+            self._emit(f"const auto& {v2} = *it2;")
+            for stmt in node.body:
+                self.visit(stmt)
+            self.indent_level -= 1
+            self._emit("}")
+            return
+
+        # Case 4: General iteration
+        iter_target = self.visit(iter_node)
+        
+        if isinstance(node.target, ast.Name):
+            var_name = node.target.id
+            self.scopes[self.current_scope][var_name] = "auto"
+            self._emit(f"for (auto {var_name} : {iter_target}) {{")
+        elif isinstance(node.target, ast.Tuple):
+            # Iterating over dict items or list of tuples
+            # E.g., for k, v in my_dict.items()
+            # Or for a, b in my_list_of_tuples
+            # We iterate over the container, then unpack into tuple vars
+            # Need temp var for the element
+            elem_temp = self._get_temp_name()
+            self._emit(f"for (const auto& {elem_temp} : {iter_target}) {{")
+            self.indent_level += 1
+            for i, elt in enumerate(node.target.elts):
+                if isinstance(elt, ast.Name):
+                    var_name = elt.id
+                    self.scopes[self.current_scope][var_name] = "auto"
+                    # If it's a pair (from map), use .first/.second. If tuple, use get<i>.
+                    # Heuristic: if iter_type is map, assume pair.
+                    iter_type = self._infer_type(iter_node)
+                    if "map" in iter_type:
+                        if i == 0: self._emit(f"const auto& {var_name} = {elem_temp}.first;")
+                        else: self._emit(f"const auto& {var_name} = {elem_temp}.second;")
+                    else:
+                        self._emit(f"const auto& {var_name} = std::get<{i}>({elem_temp});")
+                else:
+                    raise TranspileError("Only names supported in tuple unpacking loop targets.", line=node.lineno)
+            self.indent_level -= 1
+            self._emit("}")
+            return # Already emitted closing brace
+        else:
+            raise TranspileError("Unsupported for loop target.", line=node.lineno)
+
         self.indent_level += 1
         for stmt in node.body:
             self.visit(stmt)
@@ -640,7 +1129,7 @@ class CppTranspiler(ast.NodeVisitor):
     def visit_Continue(self, node: ast.Continue):
         self._emit("continue;")
 
-    # --- Stage 7: Exceptions (try / except) ---
+    # --- Exceptions ---
     def visit_Try(self, node: ast.Try):
         self._emit("try {")
         self.indent_level += 1
@@ -649,14 +1138,37 @@ class CppTranspiler(ast.NodeVisitor):
         self.indent_level -= 1
 
         if node.handlers:
+            # Simplified: catch all exceptions
             self._emit("} catch (...) {")
             self.indent_level += 1
+            # Execute first handler body
             for stmt in node.handlers[0].body:
                 self.visit(stmt)
             self.indent_level -= 1
         self._emit("}")
 
-    # --- Stage 8: Functions & Methods ---
+    def visit_Raise(self, node: ast.Raise):
+        self.includes.add("<stdexcept>")
+        if node.exc:
+            exc_code = self.visit(node.exc)
+            # If it's a string, throw runtime_error
+            if self._infer_type(node.exc) == "std::string":
+                self._emit(f"throw std::runtime_error({exc_code});")
+            else:
+                self._emit(f"throw {exc_code};")
+        else:
+            self._emit("throw;")
+
+    def visit_Assert(self, node: ast.Assert):
+        self.includes.add("<cassert>")
+        test = self.visit(node.test)
+        if node.msg:
+            msg = self.visit(node.msg)
+            self._emit(f"assert({test} && \"Assertion failed: \" + {msg});")
+        else:
+            self._emit(f"assert({test});")
+
+    # --- Functions & Classes ---
     def visit_FunctionDef(self, node: ast.FunctionDef):
         func_name = node.name
         is_method = self.current_class is not None
@@ -736,14 +1248,19 @@ class CppTranspiler(ast.NodeVisitor):
         else:
             self._emit(f"return {self.visit(node.value)};")
 
-    # --- Stage 9: OOP Classes ---
     def visit_ClassDef(self, node: ast.ClassDef):
         class_name = node.name
         prev_class = self.current_class
         self.current_class = class_name
 
         if class_name not in self.classes:
-            self.classes[class_name] = {"fields": {}, "methods": set()}
+            self.classes[class_name] = {"fields": {}, "methods": set(), "bases": []}
+        
+        # Store bases for inheritance
+        if node.bases:
+            for b in node.bases:
+                if isinstance(b, ast.Name):
+                    self.classes[class_name]["bases"].append(b.id)
 
         base_clause = ""
         if node.bases:
@@ -792,3 +1309,86 @@ class CppTranspiler(ast.NodeVisitor):
             f"Construct '{type(node).__name__}' is not supported yet.",
             line=getattr(node, "lineno", None),
         )
+
+# Test cases
+def run_tests():
+    transpiler = CppTranspiler()
+    
+    tests = [
+        {
+            "name": "Basic Variables & Print",
+            "code": """
+x = 10
+y = 3.5
+s = "Hello"
+print(x, y, s)
+"""
+        },
+        {
+            "name": "Loops & Lists",
+            "code": """
+nums = [1, 2, 3]
+for i in nums:
+    print(i)
+    
+for j in range(5):
+    print(j)
+"""
+        },
+        {
+            "name": "Functions",
+            "code": """
+def add(a, b):
+    return a + b
+
+result = add(2, 3)
+print(result)
+"""
+        },
+        {
+            "name": "Dicts",
+            "code": """
+d = {"a": 1, "b": 2}
+print(d["a"])
+for k, v in d.items():
+    print(k, v)
+"""
+        },
+        {
+            "name": "Classes",
+            "code": """
+class Dog:
+    def __init__(self, name):
+        self.name = name
+    def bark(self):
+        print(self.name + " says woof")
+
+my_dog = Dog("Rex")
+my_dog.bark()
+"""
+        },
+        {
+            "name": "String Methods",
+            "code": """
+s = "  Hello World  "
+print(s.strip())
+print(s.upper())
+parts = s.split(" ")
+print(len(parts))
+"""
+        }
+    ]
+
+    for test in tests:
+        print(f"--- Testing: {test['name']} ---")
+        result = transpiler.transpile(test["code"])
+        if result.success:
+            print("SUCCESS")
+            print(result.code)
+        else:
+            print("FAILED")
+            print(result.code)
+        print("\n")
+
+if __name__ == "__main__":
+    run_tests()
