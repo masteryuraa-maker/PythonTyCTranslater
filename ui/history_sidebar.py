@@ -1,100 +1,112 @@
 from PySide6.QtWidgets import (
-    QFrame, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QListWidget, QListWidgetItem
+    QFrame, QVBoxLayout, QLabel, QPushButton,
+    QListWidget, QListWidgetItem
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal, Qt, QPropertyAnimation, QEasingCurve
 
 
 class HistorySidebar(QFrame):
-    """Бокова панель історії перекладів у фірмовій зеленій гамі PyConvert."""
     chat_selected = Signal(dict)
     new_chat_clicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(250)
-        self.setObjectName("history_panel")
+        self.target_width = 260
+        self.is_expanded = False
+
+        self.setMinimumWidth(0)
+        self.setMaximumWidth(0)
+
         self.setStyleSheet("""
-            QFrame#history_panel {
+            HistorySidebar {
                 background-color: #68a858;
                 border-right: 2px solid #000000;
-            }
-            QLabel {
-                border: none;
-                background: transparent;
-                font-family: "Comic Sans MS";
-                font-size: 16px;
-                font-weight: bold;
-                color: #132a0e;
-            }
-            QPushButton#new_btn, QPushButton#close_btn {
-                background-color: #ecffe7;
-                color: #000000;
-                border: 2px solid #000000;
-                border-radius: 6px;
-                font-family: "Segoe UI";
-                font-size: 13px;
-                font-weight: bold;
-            }
-            QPushButton#new_btn {
-                padding: 6px 10px;
-            }
-            QPushButton#new_btn:hover, QPushButton#close_btn:hover {
-                background-color: #2d5a27;
-                color: #ffffff;
-            }
-            QListWidget {
-                background-color: transparent;
-                border: none;
-                outline: none;
-                font-family: "Consolas";
-                font-size: 12px;
-            }
-            QListWidget::item {
-                background-color: #ecffe7;
-                color: #000000;
-                border: 2px solid #000000;
-                border-radius: 6px;
-                padding: 8px;
-                margin-bottom: 6px;
-            }
-            QListWidget::item:hover {
-                background-color: #d8ffce;
-            }
-            QListWidget::item:selected {
-                background-color: #2d5a27;
-                color: #ffffff;
-                font-weight: bold;
             }
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(10, 12, 10, 12)
         layout.setSpacing(10)
 
-        header_layout = QHBoxLayout()
-        title = QLabel("History")
+        header_label = QLabel("Translation History")
+        header_label.setStyleSheet("""
+            font-family: "Segoe UI";
+            font-size: 15px;
+            font-weight: bold;
+            color: #000000;
+            border: none;
+            background: transparent;
+        """)
+        layout.addWidget(header_label)
 
-        close_btn = QPushButton("✕")
-        close_btn.setObjectName("close_btn")
-        close_btn.setFixedSize(26, 26)
-        close_btn.clicked.connect(self.hide)
-
-        header_layout.addWidget(title)
-        header_layout.addStretch()
-        header_layout.addWidget(close_btn)
-        layout.addLayout(header_layout)
-
-        new_btn = QPushButton("+ New")
-        new_btn.setObjectName("new_btn")
-        new_btn.clicked.connect(self.new_chat_clicked.emit)
-        layout.addWidget(new_btn)
+        self.new_chat_btn = QPushButton("+ New Translation")
+        self.new_chat_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #ffffff;
+                color: #000000;
+                border: 2px solid #000000;
+                border-radius: 6px;
+                padding: 8px 10px;
+                font-weight: bold;
+                font-size: 13px;
+            }
+            QPushButton:hover {
+                background-color: #2d5a27;
+                color: #ffffff;
+            }
+        """)
+        self.new_chat_btn.clicked.connect(self.new_chat_clicked.emit)
+        layout.addWidget(self.new_chat_btn)
 
         self.chat_list = QListWidget()
+        self.chat_list.setStyleSheet("""
+            QListWidget {
+                background-color: #ecffe7;
+                color: #000000;
+                border: 2px solid #000000;
+                border-radius: 6px;
+                padding: 6px;
+                font-family: "Consolas";
+                font-size: 13px;
+                outline: none;
+            }
+            QListWidget::item {
+                background-color: #b8f2aa;
+                color: #000000;
+                border: 2px solid #000000;
+                border-radius: 6px;
+                padding: 8px 10px;
+                margin-bottom: 6px;
+                font-weight: bold;
+            }
+            QListWidget::item:hover {
+                background-color: #96e084;
+            }
+            QListWidget::item:selected {
+                background-color: #2d5a27;
+                color: #ffffff;
+                border: 2px solid #000000;
+            }
+        """)
         self.chat_list.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.chat_list)
 
-        self.hide()
+        self.anim = QPropertyAnimation(self, b"maximumWidth")
+        self.anim.setDuration(300)
+        self.anim.setEasingCurve(QEasingCurve.OutCubic)
+
+    def toggle_panel(self):
+        """Плавно відкриває або закриває панель збоку."""
+        self.anim.stop()
+        if not self.is_expanded:
+            self.is_expanded = True
+            self.anim.setStartValue(self.width())
+            self.anim.setEndValue(self.target_width)
+        else:
+            self.is_expanded = False
+            self.anim.setStartValue(self.width())
+            self.anim.setEndValue(0)
+        self.anim.start()
 
     def add_entry(self, title, source_code, target_lang, translated_code):
         item = QListWidgetItem(title)

@@ -1,30 +1,75 @@
 import os
 import sys
-from PySide6.QtWidgets import *
-from PySide6.QtCore import QTimer, QDateTime, Qt
-from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QStackedWidget, QWidget,
+    QHBoxLayout, QVBoxLayout, QFrame, QLabel, QComboBox,
+    QPlainTextEdit, QPushButton
+)
+from PySide6.QtCore import (
+    QTimer, QDateTime, Qt, QPropertyAnimation,
+    QEasingCurve, Property
+)
+from PySide6.QtGui import QIcon, QPainter, QColor
 from ui.intro_screen import IntroScreen
 from ui.history_sidebar import HistorySidebar
 
+
+class WhiteFadeOverlay(QWidget):
+    """Непрозора біла шторка всередині вікна: плавно розчиняє заставку у білий і відкриває конвертер."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._alpha = 0
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def get_alpha(self):
+        return self._alpha
+
+    def set_alpha(self, value):
+        self._alpha = int(value)
+        self.update()
+
+    alpha = Property(int, get_alpha, set_alpha)
+
+    def paintEvent(self, event):
+        if self._alpha > 0:
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), QColor(255, 255, 255, self._alpha))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.overlay = WhiteFadeOverlay(self)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.overlay.setGeometry(self.rect())
+
+
 app = QApplication(sys.argv)
 
-base_dir = os.path.dirname(os.path.abspath(__file__))
-logo_path = os.path.join(base_dir, "assets", "logo1.png")
+if getattr(sys, 'frozen', False):
+    base_dir = sys._MEIPASS
+else:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
 
-window = QMainWindow()
+icon_path = os.path.join(base_dir, "assets", "logo2.ico")
+
+window = MainWindow()
 window.setWindowTitle("PyConvert")
-if os.path.exists(logo_path):
-    window.setWindowIcon(QIcon(logo_path))
+if os.path.exists(icon_path):
+    window.setWindowIcon(QIcon(icon_path))
 window.resize(1100, 650)
 
 stacked_widget = QStackedWidget()
 window.setCentralWidget(stacked_widget)
 
-# --- СЦЕНА 1: Анімована заставка ---
+# --- SCENE 1: Intro Screen ---
 intro_screen = IntroScreen()
 stacked_widget.addWidget(intro_screen)
 
-# --- СЦЕНА 2: Основний екран конвертера ---
+# --- SCENE 2: Main Converter Screen ---
 converter_screen = QWidget()
 converter_screen.setStyleSheet("background-color: #a7ff91; color: #132a0e;")
 
@@ -32,18 +77,18 @@ root_h_layout = QHBoxLayout(converter_screen)
 root_h_layout.setContentsMargins(0, 0, 0, 0)
 root_h_layout.setSpacing(0)
 
-# 1. Бокова панель історії
+# 1. History Sidebar (collapsible)
 history_sidebar = HistorySidebar()
 root_h_layout.addWidget(history_sidebar)
 
-# 2. Права основна частина екрана
+# 2. Main Workspace Area
 content_widget = QWidget()
 main_layout = QVBoxLayout(content_widget)
 main_layout.setContentsMargins(15, 12, 15, 15)
 main_layout.setSpacing(12)
 root_h_layout.addWidget(content_widget)
 
-# --- ВЕРХНЯ ПАНЕЛЬ ---
+# --- TOP BAR ---
 top_bar = QFrame()
 top_bar.setObjectName("top_bar")
 top_bar.setStyleSheet("""
@@ -57,7 +102,7 @@ top_layout = QHBoxLayout(top_bar)
 top_layout.setContentsMargins(0, 0, 10, 0)
 top_layout.setSpacing(0)
 
-# Лівий блок "PyConvert"
+# Left block "PyConvert"
 title_box = QFrame()
 title_box.setStyleSheet("""
     QFrame {
@@ -74,7 +119,7 @@ title_label = QLabel("PyConvert")
 title_label.setStyleSheet('font-family: "Comic Sans MS"; font-size: 16px; font-weight: bold; color: #000000; border: none;')
 title_box_layout.addWidget(title_label)
 
-# Центральний подвійний блок [Час | Дата] з чіткими чорними смугами з обох боків
+# Center double block [Time | Date]
 clock_box = QFrame()
 clock_box.setStyleSheet("""
     QFrame {
@@ -122,7 +167,7 @@ clock_timer = QTimer()
 clock_timer.timeout.connect(update_clock)
 clock_timer.start(1000)
 
-# Правий комбобокс меню
+# Right menu combobox
 menu_combo = QComboBox()
 menu_combo.addItems(["Menu ▾", "History", "Settings (soon)", "About (soon)"])
 menu_combo.setStyleSheet("""
@@ -158,7 +203,7 @@ top_layout.addWidget(menu_combo)
 
 main_layout.addWidget(top_bar)
 
-# --- РОБОЧА ЗОНА ---
+# --- WORKSPACE ---
 workspace_layout = QHBoxLayout()
 workspace_layout.setSpacing(12)
 
@@ -170,7 +215,7 @@ column_frame_style = """
     }
 """
 
-# Ліва колонка (#68a858)
+# Left column
 left_frame = QFrame()
 left_frame.setObjectName("bordered_column")
 left_frame.setStyleSheet(column_frame_style)
@@ -182,7 +227,6 @@ py_label = QLabel("Python 3.14")
 py_label.setStyleSheet("font-weight: bold; font-size: 14px; border: none; background: transparent; color: #132a0e;")
 left_layout.addWidget(py_label)
 
-# Поле вводу тексту — світло-світло-зелене (#ecffe7)
 input_editor = QPlainTextEdit()
 input_editor.setStyleSheet("""
     background-color: #ecffe7;
@@ -195,7 +239,7 @@ input_editor.setStyleSheet("""
 input_editor.setPlaceholderText("Enter your Python code here...")
 left_layout.addWidget(input_editor)
 
-# Центральна колонка
+# Center column
 center_layout = QVBoxLayout()
 center_layout.addStretch()
 translate_btn = QPushButton("Translate →")
@@ -217,7 +261,7 @@ translate_btn.setStyleSheet("""
 center_layout.addWidget(translate_btn)
 center_layout.addStretch()
 
-# Права колонка (#68a858)
+# Right column
 right_frame = QFrame()
 right_frame.setObjectName("bordered_column")
 right_frame.setStyleSheet(column_frame_style)
@@ -226,7 +270,7 @@ right_layout = QVBoxLayout(right_frame)
 right_layout.setContentsMargins(10, 10, 10, 10)
 
 lang_combo = QComboBox()
-lang_combo.addItems(["C++ (soon)", "C# (soon)", "C (soon)"])
+lang_combo.addItems(["C++ (soon)", "C# (soon)", "C (soon)", "Delphi (soon)"])
 lang_combo.setStyleSheet("""
     QComboBox {
         background-color: #ffffff;
@@ -250,7 +294,6 @@ lang_combo.setStyleSheet("""
 """)
 right_layout.addWidget(lang_combo)
 
-# Поле виводу коду — теж світло-світло-зелене (#ecffe7)
 output_editor = QPlainTextEdit()
 output_editor.setStyleSheet("""
     background-color: #ecffe7;
@@ -261,7 +304,7 @@ output_editor.setStyleSheet("""
     font-size: 14px;
 """)
 output_editor.setReadOnly(True)
-output_editor.setPlaceholderText("your translated code will appear here")
+output_editor.setPlaceholderText("Your translated code will appear here...")
 right_layout.addWidget(output_editor)
 
 workspace_layout.addWidget(left_frame)
@@ -269,12 +312,12 @@ workspace_layout.addLayout(center_layout)
 workspace_layout.addWidget(right_frame)
 main_layout.addLayout(workspace_layout)
 
-# --- ЛОГІКА МЕНЮ ТА ІСТОРІЇ ---
+# --- MENU & HISTORY LOGIC ---
 
 def handle_menu_selection(index):
     selected = menu_combo.itemText(index)
     if selected == "History":
-        history_sidebar.setVisible(not history_sidebar.isVisible())
+        history_sidebar.toggle_panel()
     menu_combo.blockSignals(True)
     menu_combo.setCurrentIndex(0)
     menu_combo.blockSignals(False)
@@ -286,7 +329,7 @@ def handle_translate():
     target_lang = lang_combo.currentText()
 
     if not code:
-        output_editor.setPlainText("// Введіть код Python зліва для перекладу")
+        output_editor.setPlainText("// Enter Python code on the left to translate")
         return
 
     result_text = f"// Target: {target_lang}\n// Translation engine coming soon...\n\n{code}"
@@ -317,9 +360,33 @@ def start_new_chat():
 history_sidebar.new_chat_clicked.connect(start_new_chat)
 
 stacked_widget.addWidget(converter_screen)
+window.overlay.raise_()
 
 def go_to_converter():
-    stacked_widget.setCurrentWidget(converter_screen)
+    window.overlay.setGeometry(window.rect())
+    window.overlay.raise_()
+    window.overlay.show()
+
+    window.fade_out_anim = QPropertyAnimation(window.overlay, b"alpha")
+    window.fade_out_anim.setDuration(600)
+    window.fade_out_anim.setStartValue(0)
+    window.fade_out_anim.setEndValue(255)
+    window.fade_out_anim.setEasingCurve(QEasingCurve.InOutQuad)
+
+    def reveal_converter():
+        stacked_widget.setCurrentWidget(converter_screen)
+        window.overlay.raise_()
+
+        window.fade_in_anim = QPropertyAnimation(window.overlay, b"alpha")
+        window.fade_in_anim.setDuration(800)
+        window.fade_in_anim.setStartValue(255)
+        window.fade_in_anim.setEndValue(0)
+        window.fade_in_anim.setEasingCurve(QEasingCurve.OutCubic)
+        window.fade_in_anim.finished.connect(window.overlay.hide)
+        window.fade_in_anim.start()
+
+    window.fade_out_anim.finished.connect(reveal_converter)
+    window.fade_out_anim.start()
 
 intro_screen.finished.connect(go_to_converter)
 
