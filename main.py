@@ -1,3 +1,4 @@
+from transpiler.cpp_transpiler import CppTranspiler
 import os
 import sys
 from PySide6.QtWidgets import (
@@ -270,7 +271,7 @@ right_layout = QVBoxLayout(right_frame)
 right_layout.setContentsMargins(10, 10, 10, 10)
 
 lang_combo = QComboBox()
-lang_combo.addItems(["C++ (soon)", "C# (soon)", "C (soon)", "Delphi (soon)"])
+lang_combo.addItems(["C++ (Basic)", "C# (soon)", "C (soon)", "Delphi (soon)"])
 lang_combo.setStyleSheet("""
     QComboBox {
         background-color: #ffffff;
@@ -324,6 +325,8 @@ def handle_menu_selection(index):
 
 menu_combo.activated.connect(handle_menu_selection)
 
+cpp_transpiler = CppTranspiler()
+
 def handle_translate():
     code = input_editor.toPlainText().strip()
     target_lang = lang_combo.currentText()
@@ -332,14 +335,21 @@ def handle_translate():
         output_editor.setPlainText("// Enter Python code on the left to translate")
         return
 
-    result_text = f"// Target: {target_lang}\n// Translation engine coming soon...\n\n{code}"
-    output_editor.setPlainText(result_text)
-
+    if target_lang.startswith("C++"):
+        result = cpp_transpiler.transpile(code)
+        output_editor.setPlainText(result.code)
+        if not result.success:
+            return
+    else:
+        result_text = f"// Target: {target_lang}\n// Translation engine coming soon...\n\n{code}"
+        output_editor.setPlainText(result_text)
+        
+    final_code = output_editor.toPlainText()
     first_line = code.splitlines()[0][:20]
     time_tag = QDateTime.currentDateTime().toString("HH:mm")
     entry_title = f"[{time_tag}] {first_line}..."
 
-    history_sidebar.add_entry(entry_title, code, target_lang, result_text)
+    history_sidebar.add_entry(entry_title, code, target_lang, final_code)
 
 translate_btn.clicked.connect(handle_translate)
 
