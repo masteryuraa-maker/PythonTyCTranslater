@@ -343,7 +343,6 @@ def handle_translate():
     else:
         result_text = f"// Target: {target_lang}\n// Translation engine coming soon...\n\n{code}"
         output_editor.setPlainText(result_text)
-        
     final_code = output_editor.toPlainText()
     first_line = code.splitlines()[0][:20]
     time_tag = QDateTime.currentDateTime().toString("HH:mm")
